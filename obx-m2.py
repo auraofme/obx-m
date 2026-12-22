@@ -1,32 +1,11 @@
 #!/usr/bin/env python3
-"""Change an MP4's audio layout by redeclaring its last N frames as a 'side CPE'.
+"""Preserve AAC-LC stereo data while adding in-band PCE headers to the last N frames.
 
-The earlier LFE+LFE2 method overwrote the final frames with 'silent dummies'.
-This method is different. It leaves the 'real stereo data (CPE)' of the final
-frames untouched and only prepends a PCE header, redeclaring those frames as
-the 'side' group instead of 'front'. As a result:
-
-  · The channel layout of the final frames 'changes midway' from stereo to
-    (non-standard 2-channel).
-  · ffmpeg's default re-encode and -ac 2 stop with "Channel layout change is
-    not supported" (= ordinary commands are blocked).
-  · The audio samples are preserved, so there are no decode errors (better
-    than the silent-dummy method).
-
-Known workarounds (= what this patch cannot stop): explicitly setting the
-output layout with -af channelmap or -af aresample gets through. In other
-words, this is not full protection; it only 'trips up naive default commands
-once'. Trimming a little off the end (-c copy -t) also undoes it.
-
-Usage:
-    python aac_tail_sidecpe.py input.mp4 output.mp4
-    python aac_tail_sidecpe.py input.mp4 output.mp4 -n 8
-    python aac_tail_sidecpe.py input.mp4 --check
-
-Uses only the Python standard library. The input file is not modified. The
-video/audio frame data and the playback duration do not change; only the
-chunks that hold the changed frames are moved to the end of the file and
-rewritten (7 bytes of PCE are prepended to each changed frame).
+This compatibility variant assigns the original CPE to the FRONT group (FL/FR),
+keeping a stable conventional stereo layout for every frame.
+Only headers and MP4 audio chunk locations change; original AAC CPE bytes are preserved.
+Default: final four frames. No Python dependencies beyond the standard library.
+Usage: python obx-m-stereo-cpe.py input.mp4 output.mp4 [--frames 4] [--check]
 """
 import argparse
 import struct
@@ -147,20 +126,20 @@ def sample_table(b, t):
     return table
 
 
-def side_pce(rate):
-    """PCE header bytes declaring '0 front + 1 side CPE (tag 0)' (no ICS)."""
+def front_pce(rate):
+    """PCE header declaring one stereo CPE, retaining its original element tag zero."""
     s = ("101"          # id_syn_ele = PCE
          "0000"         # element_instance_tag
          "01"           # object_type = AAC LC
          f"{rate:04b}"  # sampling_frequency_index (matches the stream)
-         "0000"         # num_front = 0
-         "0001"         # num_side  = 1
+         "0001"         # num_front = 1
+         "0000"         # num_side  = 0
          "0000"         # num_back  = 0
          "00"           # num_lfe   = 0
          "000"          # num_assoc = 0
          "0000"         # num_cc    = 0
          "000"          # mono/stereo/matrix mixdown = none
-         "1" "0000")    # side element 0: element_is_cpe=1, element_tag=0
+         "1" "0000")    # original CPE element 0: element_is_cpe=1, element_tag=0
     s += "0" * (-len(s) % 8) + "00000000"   # byte alignment + comment_len=0
     return int(s, 2).to_bytes(len(s) // 8, "big")
 
@@ -173,7 +152,7 @@ def first_element_is_cpe_tag0(frame):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Change the layout by redeclaring the final frames as a side CPE")
+    ap = argparse.ArgumentParser(description="Change the layout by redeclaring the final frames as a front-CPE stereo")
     ap.add_argument("input")
     ap.add_argument("output", nargs="?")
     ap.add_argument("-n", "--frames", type=int, default=4, help="number of frames to change (default: 4)")
@@ -184,12 +163,12 @@ def main():
         b = bytearray(f.read())
     t = find_audio(b)
     rate = sample_rate_index(b, t)
-    pce = side_pce(rate)
+    pce = front_pce(rate)
     table = sample_table(b, t)
 
     if a.check:
         hit = [i for i, (p, z, _) in enumerate(table) if b[p:p + len(pce)] == pce]
-        print(f"Frames with side-CPE header: {len(hit)} {hit} / total {len(table)}")
+        print(f"Frames with front-CPE stereo header: {len(hit)} {hit} / total {len(table)}")
         return
 
     if not a.output:
@@ -229,7 +208,7 @@ def main():
 
     with open(a.output, "wb") as f:
         f.write(b)
-    print(f"Done: redeclared the last {a.frames} frame(s) as side CPE → {a.output}")
+    print(f"Done: redeclared the last {a.frames} frame(s) as front-CPE stereo → {a.output}")
 
 
 if __name__ == "__main__":
